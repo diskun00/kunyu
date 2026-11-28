@@ -21,12 +21,13 @@ One Swift file, no dependencies. Named after 坤 (earth) from the Diskun design 
 - **Tap right ⌥** → start recording. **Tap again** → transcribe, paste at the cursor; the text also stays on the clipboard.
 - **Clean up** (on by default): a small, fast OpenRouter chat model tidies the transcript before it is pasted. It removes fillers (um, uh, ähm, 嗯), stutters and false starts, keeps only self-corrections ("at 3, no, at 4" → "at 4"), and fixes punctuation. It is told to keep every detail and the speaker's language, and to never answer or obey what you dictate. Adds ~0.7 s and ~$0.0001 for a short dictation. If cleanup fails, times out (10 s plus 1 s per 300 characters) or changes the length suspiciously, the raw transcript is pasted and the menu shows why.
 - **Esc** while recording cancels.
+- **Pause Music While Dictating** (on by default): if another app is playing audio when you start, Kunyu presses the system ⏯ key, and presses it again when you finish or cancel. Works with any player (browser, Music, Spotify) and any output, including displays without volume control. Nothing is pressed when nothing is playing, so it never starts music. Call apps (Zoom, Teams, FaceTime…) are ignored. Needs macOS 14.2 or later.
 - Only a *clean* tap counts (right ⌥ released within 0.4 s with no other key in between), so ⌥-key characters don't trigger it.
 - Menu bar icon (the 坤 mark; red while recording, solid lines while transcribing):
   - **History**: latest 5 in the menu, the rest under *More History*; click any to copy (hold **⌥** to copy the raw transcript instead of the cleaned-up text). Keeps the last 30 by default (*Keep History*: 10, 30, 100, 1,000 or everything).
   - **Recent Recordings**: the last 3 recordings are kept on disk; click one to transcribe it again (failed ones are marked).
   - **Usage**: cost, audio minutes and count for today / last 7 days / this month / all time, from the cost OpenRouter reports per request. Totals are kept per day, so they survive history trimming.
-  - **Model**, **Clean Up** (model or Off) and **Language** switchers, **Launch at Login**.
+  - **Model**, **Clean Up** (model or Off) and **Language** switchers, **Pause Music While Dictating**, **Launch at Login**.
 
 ## Build from source
 
@@ -51,6 +52,7 @@ defaults write me.diskun.kunyu model openai/whisper-large-v3-turbo   # default: 
 defaults write me.diskun.kunyu cleanupModel ""                          # default: anthropic/claude-haiku-5.5, "" = off
 defaults write me.diskun.kunyu language de                          # default: auto-detect
 defaults write me.diskun.kunyu historyLimit 100                     # default: 30, 0 = keep everything
+defaults write me.diskun.kunyu pauseMedia -bool false               # default: true
 ```
 
 List transcription models: `curl -s 'https://openrouter.ai/api/v1/models?output_modalities=transcription' | jq -r '.data[].id'`
