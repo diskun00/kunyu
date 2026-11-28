@@ -2,6 +2,7 @@
 // then paste at the cursor (result also stays on the clipboard).
 // Menu bar: history, usage/cost, last 3 recordings for retry, model and language.
 import AVFoundation
+import CoreAudio
 import ApplicationServices
 import Cocoa
 import ServiceManagement
@@ -391,6 +392,83 @@ func markImage(size: CGFloat, solid: Bool) -> NSImage {
     return img
 }
 
+// MARK: - Pause media while dictating
+
+/// On by default. `defaults write me.diskun.kunyu pauseMedia -bool false` turns it off.
+var pauseMediaEnabled: Bool { UserDefaults.standard.object(forKey: "pauseMedia") as? Bool ?? true }
+
+/// Pauses whatever is playing (browser, Music, Spotify…) with the system play/pause key, and resumes it later.
+/// The key is a toggle, so it is only pressed when another app is actually sending audio to the speakers;
+/// that way a dictation never *starts* music. Works on any output (also displays with no volume control).
+enum MediaPause {
+    /// Kunyu pressed play/pause and owes a second press.
+    static var paused = false
+
+    // Call apps keep an output stream open; pausing "media" there would start music instead.
+    static let ignored: Set<String> = ["us.zoom.xos", "com.tencent.meeting", "com.microsoft.teams2",
+                                       "com.microsoft.teams", "com.hnc.Discord", "com.apple.avconferenced",
+                                       "com.apple.FaceTime", "com.tinyspeck.slackmacgap", "com.cisco.webexmeetingsapp"]
+
+    static func pause() {
+        guard pauseMediaEnabled, !paused, othersPlaying() else { return }
+        pressPlayPause()
+        paused = true
+    }
+
+    static func resume() {
+        guard paused else { return }
+        paused = false
+        pressPlayPause()
+    }
+
+    /// True if a process other than Kunyu (and not a call app or system sound daemon) is outputting audio.
+    static func othersPlaying() -> Bool {
+        guard #available(macOS 14.2, *) else { return false }
+        func addr(_ s: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+            AudioObjectPropertyAddress(mSelector: s, mScope: kAudioObjectPropertyScopeGlobal,
+                                       mElement: kAudioObjectPropertyElementMain)
+        }
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var list = addr(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &list, 0, nil, &size) == noErr, size > 0 else { return false }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &list, 0, nil, &size, &ids) == noErr else { return false }
+        let me = ProcessInfo.processInfo.processIdentifier
+        for id in ids {
+            var a = addr(kAudioProcessPropertyIsRunningOutput)
+            var running: UInt32 = 0
+            var s = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(id, &a, 0, nil, &s, &running) == noErr, running != 0 else { continue }
+            a = addr(kAudioProcessPropertyPID)
+            var pid: pid_t = 0
+            s = UInt32(MemoryLayout<pid_t>.size)
+            if AudioObjectGetPropertyData(id, &a, 0, nil, &s, &pid) == noErr, pid == me { continue }
+            a = addr(kAudioProcessPropertyBundleID)
+            var bundle: Unmanaged<CFString>?
+            s = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            let bundleID = AudioObjectGetPropertyData(id, &a, 0, nil, &s, &bundle) == noErr
+                ? bundle?.takeRetainedValue() as String? ?? "" : ""
+            if ignored.contains(bundleID) || ["systemsoundserverd", "com.apple.PowerChime"].contains(bundleID) { continue }
+            return true
+        }
+        return false
+    }
+
+    /// The keyboard's ⏯ key (NX_KEYTYPE_PLAY), as a system-defined event. Needs Accessibility, like the paste.
+    static func pressPlayPause() {
+        let NX_KEYTYPE_PLAY = 16
+        for down in [true, false] {
+            let state = down ? 0xa : 0xb
+            let e = NSEvent.otherEvent(with: .systemDefined, location: .zero,
+                                       modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(state) << 8),
+                                       timestamp: 0, windowNumber: 0, context: nil, subtype: 8,
+                                       data1: (NX_KEYTYPE_PLAY << 16) | (state << 8), data2: -1)
+            e?.cgEvent?.post(tap: .cghidEventTap)
+        }
+    }
+}
+
 // MARK: - App
 
 enum State { case idle, recording, transcribing }
@@ -434,6 +512,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if AXIsProcessTrusted() { self.installMonitors() }
             self.updateIcon()
         }
+    }
+
+    func applicationWillTerminate(_ note: Notification) {
+        MediaPause.resume()  // quit while recording: don't leave the music paused
+    }
+
+    @objc func togglePauseMedia() {
+        UserDefaults.standard.set(!pauseMediaEnabled, forKey: "pauseMedia")
     }
 
     // MARK: Permissions
@@ -595,6 +681,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard r.record() else { throw KunyuError(message: "Recorder failed to start") }
             recorder = r
             state = .recording
+            MediaPause.pause()
             NSSound(named: "Tink")?.play()
         } catch {
             fail("Could not record: \(error.localizedDescription)")
@@ -604,6 +691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func cancelRecording() {
         guard let r = recorder else { return }
         r.stop()
+        MediaPause.resume()
         try? FileManager.default.removeItem(at: r.url)
         recorder = nil
         state = .idle
@@ -614,6 +702,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let r = recorder else { return }
         let duration = r.currentTime
         r.stop()
+        MediaPause.resume()
         recorder = nil
         if duration < 0.4 {  // stray double-tap: not worth an API call
             try? FileManager.default.removeItem(at: r.url)
@@ -786,6 +875,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(choiceMenu("Language", Self.languages, current: language ?? "", action: #selector(pickLanguage(_:))))
         menu.addItem(choiceMenu("Keep History", Self.historyLimits, current: String(historyLimit),
                                 action: #selector(pickHistoryLimit(_:))))
+        let pauseItem = item("Pause Music While Dictating", #selector(togglePauseMedia))
+        pauseItem.state = pauseMediaEnabled ? .on : .off
+        pauseItem.toolTip = "Pauses whatever is playing while you speak and resumes it afterwards (system ⏯ key)"
+        menu.addItem(pauseItem)
         let login = item("Launch at Login", #selector(toggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
