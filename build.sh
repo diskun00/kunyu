@@ -3,6 +3,7 @@
 # Signing with a stable identity keeps Accessibility/Microphone grants across rebuilds.
 #   ./build.sh               build + install + launch
 #   ./build.sh --no-launch   build + install only
+#   ./build.sh --build-only  build + sign into build/Kunyu.app; leave the installed app alone
 #   ./build.sh --icon        regenerate Resources/AppIcon.icns first
 set -euo pipefail
 cd "${0:A:h}"
@@ -24,14 +25,17 @@ fi
 
 rm -rf "$BUILD"
 mkdir -p "$BUILD/Contents/MacOS" "$BUILD/Contents/Resources"
-# Universal binary: Intel + Apple Silicon.
-for arch in x86_64 arm64; do
-  swiftc -swift-version 5 -O -target $arch-apple-macosx13.0 -o build/Kunyu-$arch Sources/main.swift
-done
+# Universal binary. Apple Silicon (macOS 14+) links FluidAudio for local models;
+# Intel (macOS 13+) is compiled without it and only offers the cloud models.
+swift build -c release --arch arm64
+cp "$(swift build -c release --arch arm64 --show-bin-path)/Kunyu" build/Kunyu-arm64
+swiftc -swift-version 5 -O -target x86_64-apple-macosx13.0 -o build/Kunyu-x86_64 Sources/main.swift Sources/LocalSTT.swift
 lipo -create build/Kunyu-x86_64 build/Kunyu-arm64 -output "$BUILD/Contents/MacOS/Kunyu"
 cp Info.plist "$BUILD/Contents/Info.plist"
 cp Resources/AppIcon.icns "$BUILD/Contents/Resources/"
 codesign --force --sign "$IDENTITY" "$BUILD"
+
+if [[ " $* " == *" --build-only "* ]]; then echo "Built $PWD/$BUILD"; exit 0; fi
 
 pkill -x Kunyu 2>/dev/null || true
 mkdir -p "$HOME/Applications"

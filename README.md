@@ -7,11 +7,11 @@ A tiny macOS menu bar dictation app using <a href="https://openrouter.ai">OpenRo
 
 <p align="center"><img src="docs/menu.png" width="600" alt="Kunyu's menu bar menu: history, retry, usage, model and language"></p>
 
-One Swift file, no dependencies. Named after 坤 (earth) from the Diskun design system; the icon is its six-broken-line mark.
+Small and native; the only dependency is [FluidAudio](https://github.com/FluidInference/FluidAudio), for on-device models. Named after 坤 (earth) from the Diskun design system; the icon is its six-broken-line mark.
 
 ## Download
 
-1. Get **Kunyu.zip** from the [latest release](https://github.com/diskun00/kunyu/releases/latest), unzip it and move **Kunyu.app** to Applications. Works on Apple Silicon and Intel, macOS 13 or later.
+1. Get **Kunyu.zip** from the [latest release](https://github.com/diskun00/kunyu/releases/latest), unzip it and move **Kunyu.app** to Applications. Works on Apple Silicon (macOS 14 or later) and Intel (macOS 13 or later, cloud models only).
 2. Open it. The app isn't notarized by Apple, so macOS will say it can't verify it. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway** (once).
 3. Click the 坤 icon in the menu bar and follow the **!** items: add your [OpenRouter API key](https://openrouter.ai/keys), then allow Microphone and Accessibility.
 4. Tap **right ⌥**, speak, tap **right ⌥** again.
@@ -28,6 +28,22 @@ One Swift file, no dependencies. Named after 坤 (earth) from the Diskun design 
   - **Recent Recordings**: the last 3 recordings are kept on disk; click one to transcribe it again (failed ones are marked).
   - **Usage**: cost, audio minutes and count for today / last 7 days / this month / all time, from the cost OpenRouter reports per request. Totals are kept per day, so they survive history trimming.
   - **Model**, **Clean Up** (model or Off) and **Language** switchers, **Pause Music While Dictating**, **Launch at Login**.
+
+## Local models (Apple Silicon)
+
+Pick a **Local:** entry under **Model** to transcribe on your Mac: no API key, no cost, and neither audio nor text is
+sent anywhere. **Clean Up** and **Clipboard as Context** are skipped with local models, because cleanup is a cloud call.
+If a local model fails you get an error; Kunyu never falls back to the cloud.
+
+Kunyu doesn't download models itself. An entry appears once the files are in `~/Library/Application Support/Kunyu/models/`:
+
+| Folder | Files from | Size |
+|---|---|---|
+| `cohere-transcribe-2.0-nano` | [`q8/`](https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml/tree/main/q8) | 0.5 GB |
+| `cohere-transcribe-2.0` | [`f16/`](https://huggingface.co/FluidInference/cohere-transcribe-2.0-coreml/tree/main/f16) | 4 GB |
+
+Needed: `vocab.json` and the `.mlmodelc` folders `cohere_encoder_v3`, `cohere_cross_kv` and
+`cohere_decoder_cache_external_v5` (Nano: `…_v5_int8`).
 
 ## Build from source
 
@@ -53,6 +69,7 @@ defaults write me.diskun.kunyu cleanupModel ""                          # defaul
 defaults write me.diskun.kunyu language de                          # default: auto-detect
 defaults write me.diskun.kunyu historyLimit 100                     # default: 30, 0 = keep everything
 defaults write me.diskun.kunyu pauseMedia -bool false               # default: true
+defaults write me.diskun.kunyu clipboardContext -bool false         # default: true
 ```
 
 List transcription models: `curl -s 'https://openrouter.ai/api/v1/models?output_modalities=transcription' | jq -r '.data[].id'`
@@ -73,7 +90,7 @@ Cleanup model verified with ZDR on 2026-11-03: `anthropic/claude-haiku-5.5` (`go
 ## Testing without the mic
 
 ```sh
-~/Applications/Kunyu.app/Contents/MacOS/Kunyu --transcribe some.m4a   # prints cleaned text; raw text, models, length, cost on stderr
+~/Applications/Kunyu.app/Contents/MacOS/Kunyu --transcribe some.m4a [model]   # prints cleaned text; raw text, models, length, cost on stderr
 echo "um, so, uh, test" | ~/Applications/Kunyu.app/Contents/MacOS/Kunyu --cleanup [model]   # cleanup only; time and cost on stderr
 ```
 
