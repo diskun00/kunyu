@@ -54,7 +54,7 @@ enum LocalModel: String, CaseIterable {
 }
 
 #if canImport(FluidAudio)
-/// Keeps one model in memory; switching models frees the other.
+/// Keeps one model in memory while it is being used; switching models frees the other.
 actor LocalEngine {
     static let shared = LocalEngine()
     enum Loaded: @unchecked Sendable {  // only used from inside this actor
@@ -63,8 +63,20 @@ actor LocalEngine {
     }
     private var loaded: (id: LocalModel, task: Task<Loaded, Error>)?
     private let pipeline = CoherePipeline()
+    /// Qwen3 holds 2.4 GB. Free it after this long without a dictation; the next recording loads it again.
+    private var idleLimit = Duration.seconds(600)
+    private var idleTimer: Task<Void, Never>?
+
+    private func restartIdleTimer() {
+        idleTimer?.cancel()
+        idleTimer = Task { [idleLimit] in
+            do { try await Task.sleep(for: idleLimit) } catch { return }  // used again in the meantime
+            if !Task.isCancelled { unload() }
+        }
+    }
 
     func models(_ m: LocalModel) async throws -> Loaded {
+        restartIdleTimer()
         if let loaded, loaded.id == m { return try await loaded.task.value }
         guard m.isInstalled else { throw KunyuError(message: "Local model files are missing in \(m.folder.path)") }
         let task = Task { () async throws -> Loaded in
@@ -84,9 +96,45 @@ actor LocalEngine {
         }
     }
 
-    func unload() { loaded = nil }
+    func unload() {
+        idleTimer?.cancel()
+        loaded = nil
+        Memory.clearCache()
+    }
+
+    /// For `--bench-local`: load and transcribe times, and whether the idle timer really gives the memory back.
+    func bench(_ file: URL, _ m: LocalModel, report: (String) -> Void) async throws {
+        idleLimit = .seconds(2)
+        for round in ["first load", "after idle unload"] {
+            var t = Date()
+            _ = try await models(m)
+            let load = Date().timeIntervalSince(t)
+            var runs: [String] = []
+            for _ in 1...3 {
+                t = Date()
+                _ = try await transcribe(file, m, language: nil)
+                runs.append(String(format: "%.2f", Date().timeIntervalSince(t)))
+            }
+            let used = Self.footprintMB()
+            try await Task.sleep(for: .seconds(4))
+            report(String(format: "%@: load %.2f s, transcribe %@ s, memory %d MB, after idle %d MB (%@)", round, load,
+                          runs.joined(separator: " / "), used, Self.footprintMB(), loaded == nil ? "unloaded" : "STILL LOADED"))
+        }
+    }
+
+    private static func footprintMB() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let ok = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return ok == KERN_SUCCESS ? Int(info.phys_footprint >> 20) : -1
+    }
 
     func transcribe(_ file: URL, _ m: LocalModel, language: String?) async throws -> Transcript {
+        defer { restartIdleTimer() }  // count from the end of the dictation, however long it took
         let model = try await self.models(m)
         let samples = try AudioConverter().resampleAudioFile(file)
         let seconds = Double(samples.count) / 16000

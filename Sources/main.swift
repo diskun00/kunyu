@@ -1147,6 +1147,18 @@ if args.count == 2, args[1] == "--import-key" {
 }
 func stderr(_ s: String) { FileHandle.standardError.write((s + "\n").data(using: .utf8)!) }
 
+#if canImport(FluidAudio)
+if args.count == 4, args[1] == "--bench-local", let m = LocalModel(rawValue: args[3]) {
+    // Kunyu --bench-local file.m4a local/…: load and transcribe times, memory, and the idle unload.
+    Task.detached {
+        do {
+            try await LocalEngine.shared.bench(URL(fileURLWithPath: args[2]), m) { print($0) }
+            exit(0)
+        } catch { stderr("error: \(error.localizedDescription)"); exit(1) }
+    }
+    RunLoop.main.run()
+}
+#endif
 if args.count == 2, args[1] == "--now-playing" {
     // What the music pause sees: "playing|app", "paused|app" or "unknown". Presses nothing.
     print(MediaPause.nowPlaying().map { "\($0.playing ? "playing" : "paused")|\($0.app)" } ?? "unknown")

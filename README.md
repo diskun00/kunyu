@@ -33,7 +33,8 @@ Small and native; the only dependencies are [FluidAudio](https://github.com/Flui
 
 Pick a **Local:** entry under **Model** to transcribe on your Mac: no API key, no cost, and neither audio nor text is
 sent anywhere. **Clean Up** and **Clipboard as Context** are skipped with local models, because cleanup is a cloud call.
-If a local model fails you get an error; Kunyu never falls back to the cloud.
+If a local model fails you get an error; Kunyu never falls back to the cloud. The model is freed from memory after
+10 minutes without a dictation (Qwen3 uses about 2.4 GB) and loads again while you speak.
 
 Kunyu doesn't download models itself. An entry appears once the files are in `~/Library/Application Support/Kunyu/models/`:
 
