@@ -1,5 +1,5 @@
 **New**
-- **On-device transcription** (Apple Silicon): dictate without sending your audio or text anywhere. Qwen3 1.7B is the best choice for mixed Chinese and English; two Cohere models are also supported. Models are downloaded separately, see [On-device models](https://github.com/diskun00/kunyu#readme).
+- **On-device transcription** (Apple Silicon): dictate without sending your audio or text anywhere. Qwen3 1.7B is the best choice for mixed Chinese and English; two Cohere models are also supported. Models are downloaded separately, see [Local models](https://github.com/diskun00/kunyu#local-models-apple-silicon).
 - Clipboard context, and a menu bar icon that turns red while recording.
 
 **Fixed**
