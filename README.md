@@ -100,9 +100,10 @@ echo "um, so, uh, test" | ~/Applications/Kunyu.app/Contents/MacOS/Kunyu --cleanu
 
 ## Releasing
 
-Bump `CFBundleShortVersionString` (and `CFBundleVersion`) in `Info.plist` and merge to `main`. The
-[Release workflow](.github/workflows/release.yml) builds on a macOS runner and publishes `v<version>` with
-`Kunyu.zip`, unless that release already exists (it can also be started by hand from the Actions tab).
+Bump `CFBundleShortVersionString` (and `CFBundleVersion`) in `Info.plist`, describe the changes in
+`RELEASE_NOTES.md` and merge to `main`. The [Release workflow](.github/workflows/release.yml) builds the app,
+checks that it starts on macOS 15, and publishes `v<version>` with `Kunyu.zip`, unless that release already
+exists. Started by hand on another branch (Actions tab), it does everything except publish.
 
 CI signs with the "Apple Development" certificate from the `MACOS_CERT_P12` (base64 `.p12`) and
 `MACOS_CERT_PASSWORD` repo secrets, so updates keep their Accessibility and Microphone grants. Without the
