@@ -37,11 +37,15 @@ SPM=(swift build -c release --arch arm64 --build-system native)
 cp "$("${SPM[@]}" --show-bin-path)/Kunyu" build/Kunyu-arm64
 strip -x build/Kunyu-arm64 2>/dev/null  # local symbols only: 45 MB -> 26 MB
 # macOS before 26 lacks this Swift library, so ship it; newer systems use their own copy.
-mkdir -p "$BUILD/Contents/Frameworks"
-TOOLCHAIN_RPATH=$(otool -l build/Kunyu-arm64 | awk '/ path .*\/swift-[0-9.]+\/macosx /{print $2; exit}')
-cp "$TOOLCHAIN_RPATH/libswiftCompatibilitySpan.dylib" "$BUILD/Contents/Frameworks/"
-install_name_tool -delete_rpath "$TOOLCHAIN_RPATH" -add_rpath @executable_path/../Frameworks build/Kunyu-arm64 2>/dev/null
-codesign --force --sign "$IDENTITY" "$BUILD/Contents/Frameworks/libswiftCompatibilitySpan.dylib"
+if otool -L build/Kunyu-arm64 | grep -q libswiftCompatibilitySpan; then
+  mkdir -p "$BUILD/Contents/Frameworks"
+  cp "$(dirname "$(xcrun -f swiftc)")/../lib/swift-6.2/macosx/libswiftCompatibilitySpan.dylib" "$BUILD/Contents/Frameworks/"
+  install_name_tool -add_rpath @executable_path/../Frameworks build/Kunyu-arm64 2>/dev/null
+  codesign --force --sign "$IDENTITY" "$BUILD/Contents/Frameworks/libswiftCompatibilitySpan.dylib"
+fi
+for rpath in ${(f)"$(otool -l build/Kunyu-arm64 | awk '/ path .*\/lib\/swift-[0-9.]+\/macosx /{print $2}')"}; do
+  install_name_tool -delete_rpath "$rpath" build/Kunyu-arm64 2>/dev/null  # points into this Mac's Xcode
+done
 # The few kernels MLX does not compile at run time (~9 source files; needs Xcode and its Metal toolchain:
 # `xcodebuild -downloadComponent MetalToolchain`). Flags as in mlx/backend/metal/kernels/CMakeLists.txt.
 KERNELS=.build/checkouts/mlx-swift/Source/Cmlx/mlx-generated/metal
