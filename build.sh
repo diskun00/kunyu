@@ -67,6 +67,7 @@ codesign --verify --deep --strict "$BUILD"
 if [[ " $* " == *" --build-only "* ]]; then echo "Built $PWD/$BUILD"; exit 0; fi
 
 pkill -x Kunyu 2>/dev/null || true
+for _ in {1..50}; do pgrep -x Kunyu >/dev/null || break; sleep 0.1; done  # opening too early fails with -600
 mkdir -p "$HOME/Applications"
 rm -rf "$DEST"
 cp -R "$BUILD" "$DEST"
