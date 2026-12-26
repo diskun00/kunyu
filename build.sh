@@ -41,7 +41,8 @@ if otool -L build/Kunyu-arm64 | grep -q libswiftCompatibilitySpan; then
   mkdir -p "$BUILD/Contents/Frameworks"
   cp "$(dirname "$(xcrun -f swiftc)")/../lib/swift-6.2/macosx/libswiftCompatibilitySpan.dylib" "$BUILD/Contents/Frameworks/"
   install_name_tool -add_rpath @executable_path/../Frameworks build/Kunyu-arm64 2>/dev/null
-  codesign --force --sign "$IDENTITY" "$BUILD/Contents/Frameworks/libswiftCompatibilitySpan.dylib"
+  # Ad hoc is enough: the app's signature below seals this exact file, and it saves a password prompt.
+  codesign --force --sign - "$BUILD/Contents/Frameworks/libswiftCompatibilitySpan.dylib"
 fi
 for rpath in ${(f)"$(otool -l build/Kunyu-arm64 | awk '/ path .*\/lib\/swift-[0-9.]+\/macosx /{print $2}')"}; do
   install_name_tool -delete_rpath "$rpath" build/Kunyu-arm64 2>/dev/null  # points into this Mac's Xcode
@@ -59,13 +60,16 @@ swiftc -swift-version 5 -O -target x86_64-apple-macosx13.0 -o build/Kunyu-x86_64
 lipo -create build/Kunyu-x86_64 build/Kunyu-arm64 -output "$BUILD/Contents/MacOS/Kunyu"
 cp Info.plist "$BUILD/Contents/Info.plist"
 cp Resources/AppIcon.icns "$BUILD/Contents/Resources/"
-codesign --force --sign "$IDENTITY" "$BUILD"
 # macOS ties Accessibility/Microphone grants to this rule. The default one names the certificate, which
 # contains the Apple ID's email; use the team instead, so any certificate of the team keeps the grants.
-TEAM=$(codesign -dvv "$BUILD" 2>&1 | sed -n 's/^TeamIdentifier=//p')
-if [[ "$TEAM" =~ '^[A-Z0-9]{10}$' ]]; then
-  codesign --force --sign "$IDENTITY" -r="designated => identifier \"me.diskun.kunyu\" and anchor apple generic and certificate leaf[subject.OU] = \"$TEAM\"" "$BUILD"
+# The team is read from the certificate, not from a first signature: each signature can ask for the password.
+RULE=()
+if [[ "$IDENTITY" != "-" ]]; then
+  TEAM=$(security find-certificate -c "$IDENTITY" -p | openssl x509 -noout -subject -nameopt multiline | sed -n 's/^ *organizationalUnitName *= *//p')
+  [[ "$TEAM" =~ '^[A-Z0-9]{10}$' ]] || { echo "No developer team in certificate “$IDENTITY”" >&2; exit 1; }
+  RULE=(-r="designated => identifier \"me.diskun.kunyu\" and anchor apple generic and certificate leaf[subject.OU] = \"$TEAM\"")
 fi
+codesign --force --sign "$IDENTITY" "${RULE[@]}" "$BUILD"
 codesign --verify --deep --strict "$BUILD"
 
 if [[ " $* " == *" --build-only "* ]]; then echo "Built $PWD/$BUILD"; exit 0; fi
