@@ -2,7 +2,6 @@
 // then paste at the cursor (result also stays on the clipboard).
 // Menu bar: history, usage/cost, last 3 recordings for retry, model and language.
 import AVFoundation
-import CoreAudio
 import ApplicationServices
 import Cocoa
 import ServiceManagement
@@ -463,61 +462,62 @@ func markImage(size: CGFloat, solid: Bool, color: NSColor? = nil) -> NSImage {
 var pauseMediaEnabled: Bool { UserDefaults.standard.object(forKey: "pauseMedia") as? Bool ?? true }
 
 /// Pauses whatever is playing (browser, Music, Spotify…) with the system play/pause key, and resumes it later.
-/// The key is a toggle, so it is only pressed when another app is actually sending audio to the speakers;
-/// that way a dictation never *starts* music. Works on any output (also displays with no volume control).
+/// The key is a toggle: pressed while nothing plays, it *starts* something, or opens Music. So it is only pressed
+/// when macOS says media is playing, and again only if that same app is still paused. Unknown state = do nothing.
+/// (An open audio stream is no proof: browsers keep theirs running long after a video was paused.)
 enum MediaPause {
-    /// Kunyu pressed play/pause and owes a second press.
-    static var paused = false
-
-    // Call apps keep an output stream open; pausing "media" there would start music instead.
-    static let ignored: Set<String> = ["us.zoom.xos", "com.tencent.meeting", "com.microsoft.teams2",
-                                       "com.microsoft.teams", "com.hnc.Discord", "com.apple.avconferenced",
-                                       "com.apple.FaceTime", "com.tinyspeck.slackmacgap", "com.cisco.webexmeetingsapp"]
+    /// Checks run one after another here, off the main thread, so recording starts without waiting.
+    private static let queue = DispatchQueue(label: "me.diskun.kunyu.media")
+    private static var paused: (app: String, at: Date)?  // only touched on `queue`
 
     static func pause() {
-        guard pauseMediaEnabled, !paused, othersPlaying() else { return }
-        pressPlayPause()
-        paused = true
+        guard pauseMediaEnabled else { return }
+        queue.async {
+            guard paused == nil, let now = nowPlaying(), now.playing, !now.app.isEmpty else { return }
+            pressPlayPause()
+            paused = (now.app, Date())
+        }
     }
 
-    static func resume() {
-        guard paused else { return }
-        paused = false
-        pressPlayPause()
+    /// `wait`: finish before returning (when quitting).
+    static func resume(wait: Bool = false) {
+        let work = {
+            guard let p = paused else { return }
+            paused = nil
+            // Give the player a moment to report the pause after a very short dictation.
+            Thread.sleep(forTimeInterval: max(0, 0.7 - Date().timeIntervalSince(p.at)))
+            guard let now = nowPlaying(), !now.playing, now.app == p.app else { return }
+            pressPlayPause()
+        }
+        if wait { queue.sync(execute: work) } else { queue.async(execute: work) }
     }
 
-    /// True if a process other than Kunyu (and not a call app or system sound daemon) is outputting audio.
-    static func othersPlaying() -> Bool {
-        guard #available(macOS 14.2, *) else { return false }
-        func addr(_ s: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
-            AudioObjectPropertyAddress(mSelector: s, mScope: kAudioObjectPropertyScopeGlobal,
-                                       mElement: kAudioObjectPropertyElementMain)
-        }
-        let system = AudioObjectID(kAudioObjectSystemObject)
-        var list = addr(kAudioHardwarePropertyProcessObjectList)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(system, &list, 0, nil, &size) == noErr, size > 0 else { return false }
-        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyData(system, &list, 0, nil, &size, &ids) == noErr else { return false }
-        let me = ProcessInfo.processInfo.processIdentifier
-        for id in ids {
-            var a = addr(kAudioProcessPropertyIsRunningOutput)
-            var running: UInt32 = 0
-            var s = UInt32(MemoryLayout<UInt32>.size)
-            guard AudioObjectGetPropertyData(id, &a, 0, nil, &s, &running) == noErr, running != 0 else { continue }
-            a = addr(kAudioProcessPropertyPID)
-            var pid: pid_t = 0
-            s = UInt32(MemoryLayout<pid_t>.size)
-            if AudioObjectGetPropertyData(id, &a, 0, nil, &s, &pid) == noErr, pid == me { continue }
-            a = addr(kAudioProcessPropertyBundleID)
-            var bundle: Unmanaged<CFString>?
-            s = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-            let bundleID = AudioObjectGetPropertyData(id, &a, 0, nil, &s, &bundle) == noErr
-                ? bundle?.takeRetainedValue() as String? ?? "" : ""
-            if ignored.contains(bundleID) || ["systemsoundserverd", "com.apple.PowerChime"].contains(bundleID) { continue }
-            return true
-        }
-        return false
+    /// macOS's own Now Playing state. Since macOS 15.4 only Apple-signed processes may read it, hence osascript.
+    /// nil = could not tell.
+    static func nowPlaying() -> (playing: Bool, app: String)? {
+        let script = """
+        $.NSBundle.bundleWithPath('/System/Library/PrivateFrameworks/MediaRemote.framework/').load;
+        const r = $.NSClassFromString('MRNowPlayingRequest');
+        let app = '';
+        try { app = ObjC.unwrap(r.localNowPlayingPlayerPath.client.bundleIdentifier) || ''; } catch (e) {}
+        (r.localIsPlaying ? 'playing' : 'paused') + '|' + app;
+        """
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-l", "JavaScript", "-e", script]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in done.signal() }
+        do { try p.run() } catch { return nil }
+        guard done.wait(timeout: .now() + 1) == .success else { p.terminate(); return nil }
+        guard p.terminationStatus == 0 else { return nil }
+        let parts = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "|", omittingEmptySubsequences: false) ?? []
+        guard parts.count == 2 else { return nil }
+        return (parts[0] == "playing", String(parts[1]))
     }
 
     /// The keyboard's ⏯ key (NX_KEYTYPE_PLAY), as a system-defined event. Needs Accessibility, like the paste.
@@ -584,7 +584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ note: Notification) {
-        MediaPause.resume()  // quit while recording: don't leave the music paused
+        MediaPause.resume(wait: true)  // quit while recording: don't leave the music paused
     }
 
     @objc func toggleClipboardContext() {
@@ -1147,6 +1147,11 @@ if args.count == 2, args[1] == "--import-key" {
 }
 func stderr(_ s: String) { FileHandle.standardError.write((s + "\n").data(using: .utf8)!) }
 
+if args.count == 2, args[1] == "--now-playing" {
+    // What the music pause sees: "playing|app", "paused|app" or "unknown". Presses nothing.
+    print(MediaPause.nowPlaying().map { "\($0.playing ? "playing" : "paused")|\($0.app)" } ?? "unknown")
+    exit(0)
+}
 if args.count >= 2, args[1] == "--cleanup" {
     // CLI test path: echo "um, text" | Kunyu --cleanup [model]   (prints cleaned text; model, time, cost on stderr)
     let m = args.count >= 3 ? args[2] : (cleanupModel.isEmpty ? defaultCleanupModel : cleanupModel)
