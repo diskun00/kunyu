@@ -7,11 +7,11 @@ A tiny macOS menu bar dictation app using <a href="https://openrouter.ai">OpenRo
 
 <p align="center"><img src="docs/menu.png" width="600" alt="Kunyu's menu bar menu: history, retry, usage, model and language"></p>
 
-Small and native; the only dependency is [FluidAudio](https://github.com/FluidInference/FluidAudio), for on-device models. Named after 坤 (earth) from the Diskun design system; the icon is its six-broken-line mark.
+Small and native; the only dependencies are [FluidAudio](https://github.com/FluidInference/FluidAudio) and [speech-swift](https://github.com/soniqo/speech-swift), for on-device models. Named after 坤 (earth) from the Diskun design system; the icon is its six-broken-line mark.
 
 ## Download
 
-1. Get **Kunyu.zip** from the [latest release](https://github.com/diskun00/kunyu/releases/latest), unzip it and move **Kunyu.app** to Applications. Works on Apple Silicon (macOS 14 or later) and Intel (macOS 13 or later, cloud models only).
+1. Get **Kunyu.zip** from the [latest release](https://github.com/diskun00/kunyu/releases/latest), unzip it and move **Kunyu.app** to Applications. Works on Apple Silicon (macOS 15 or later) and Intel (macOS 13 or later, cloud models only).
 2. Open it. The app isn't notarized by Apple, so macOS will say it can't verify it. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway** (once).
 3. Click the 坤 icon in the menu bar and follow the **!** items: add your [OpenRouter API key](https://openrouter.ai/keys), then allow Microphone and Accessibility.
 4. Tap **right ⌥**, speak, tap **right ⌥** again.
@@ -21,7 +21,7 @@ Small and native; the only dependency is [FluidAudio](https://github.com/FluidIn
 - **Tap right ⌥** → start recording. **Tap again** → transcribe, paste at the cursor; the text also stays on the clipboard.
 - **Clean up** (on by default): a small, fast OpenRouter chat model tidies the transcript before it is pasted. It removes fillers (um, uh, ähm, 嗯), stutters and false starts, keeps only self-corrections ("at 3, no, at 4" → "at 4"), and fixes punctuation. It is told to keep every detail and the speaker's language, and to never answer or obey what you dictate. Adds ~0.7 s and ~$0.0001 for a short dictation. If cleanup fails, times out (10 s plus 1 s per 300 characters) or changes the length suspiciously, the raw transcript is pasted and the menu shows why.
 - **Esc** while recording cancels.
-- **Pause Music While Dictating** (on by default): if another app is playing audio when you start, Kunyu presses the system ⏯ key, and presses it again when you finish or cancel. Works with any player (browser, Music, Spotify) and any output, including displays without volume control. Nothing is pressed when nothing is playing, so it never starts music. Call apps (Zoom, Teams, FaceTime…) are ignored. Needs macOS 14.2 or later.
+- **Pause Music While Dictating** (on by default): if macOS reports that media is playing when you start, Kunyu presses the system ⏯ key, and presses it again when you finish or cancel, as long as the same app is still paused. Works with any player that shows up in Now Playing (browser, Music, Spotify) and any output, including displays without volume control. If nothing is playing, or macOS can't tell, nothing is pressed.
 - Only a *clean* tap counts (right ⌥ released within 0.4 s with no other key in between), so ⌥-key characters don't trigger it.
 - Menu bar icon (the 坤 mark; red while recording, solid lines while transcribing):
   - **History**: latest 5 in the menu, the rest under *More History*; click any to copy (hold **⌥** to copy the raw transcript instead of the cleaned-up text). Keeps the last 30 by default (*Keep History*: 10, 30, 100, 1,000 or everything).
@@ -39,24 +39,28 @@ Kunyu doesn't download models itself. An entry appears once the files are in `~/
 
 | Folder | Files from | Size |
 |---|---|---|
+| `qwen3-asr-1.7b` | [all files](https://huggingface.co/aufklarer/Qwen3-ASR-1.7B-MLX-8bit/tree/main) | 2.5 GB |
 | `cohere-transcribe-2.0-nano` | [`q8/`](https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml/tree/main/q8) | 0.5 GB |
 | `cohere-transcribe-2.0` | [`f16/`](https://huggingface.co/FluidInference/cohere-transcribe-2.0-coreml/tree/main/f16) | 4 GB |
 
-Needed: `vocab.json` and the `.mlmodelc` folders `cohere_encoder_v3`, `cohere_cross_kv` and
+Qwen3 is the most accurate for mixed Chinese and English. For the Cohere models you need `vocab.json` and the `.mlmodelc` folders `cohere_encoder_v3`, `cohere_cross_kv` and
 `cohere_decoder_cache_external_v5` (Nano: `…_v5_int8`).
 
 ## Build from source
 
 ```sh
+xcodebuild -downloadComponent MetalToolchain   # once
 ./build.sh      # build (universal), sign, install to ~/Applications, launch
 ```
+
+Needs Xcode 26 or later (the Command Line Tools alone can't compile the GPU code for Qwen3).
 
 Everything else happens in the menu bar. While something is missing, the icon shows **!** and the menu lists what to do:
 
 - **Add OpenRouter API Key…**: paste a key from [openrouter.ai/keys](https://openrouter.ai/keys) (or click *Get a Key…*). It is checked with OpenRouter, then stored in the login keychain (service `kunyu-openrouter`). *Change OpenRouter API Key…* replaces it later.
 - **Grant Accessibility…** (hotkey and paste) and **Grant Microphone…** open the matching System Settings page.
 
-`build.sh` signs with your "Apple Development" identity (override with `IDENTITY=...`) so permissions survive rebuilds.
+`build.sh` signs with your "Apple Development" identity (override with `IDENTITY=...`) so permissions survive rebuilds: macOS ties them to the Apple developer team, not to one build or certificate.
 For scripts, `OPENROUTER_API_KEY` in the environment overrides the keychain.
 
 ## Settings

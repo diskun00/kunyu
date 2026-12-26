@@ -1,11 +1,15 @@
-// On-device transcription with Cohere Transcribe 2.0 (Core ML, via FluidAudio).
+// On-device transcription: Qwen3-ASR (GPU, via speech-swift and MLX) and Cohere Transcribe 2.0
+// (Neural Engine, via FluidAudio).
 // Nothing here uses the network: models are read from a folder, never downloaded.
 import Foundation
 #if canImport(FluidAudio)
 import FluidAudio
+import MLX
+import Qwen3ASR
 #endif
 
 enum LocalModel: String, CaseIterable {
+    case qwen = "local/qwen3-asr-1.7b"
     case nano = "local/cohere-transcribe-2.0-nano"
     case full = "local/cohere-transcribe-2.0"
 
@@ -14,6 +18,7 @@ enum LocalModel: String, CaseIterable {
 
     var label: String {
         switch self {
+        case .qwen: return "Local: Qwen3 1.7B (best for mixed languages)"
         case .nano: return "Local: Cohere Nano (fast)"
         case .full: return "Local: Cohere 2.0 (more accurate, 4 GB)"
         }
@@ -26,6 +31,11 @@ enum LocalModel: String, CaseIterable {
     var folder: URL { Self.root.appendingPathComponent(String(rawValue.dropFirst("local/".count)), isDirectory: true) }
 
     var isInstalled: Bool {
+        if self == .qwen {
+            return ["config.json", "model.safetensors", "vocab.json", "merges.txt", "tokenizer_config.json"].allSatisfy {
+                FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path)
+            }
+        }
         let decoder = self == .nano ? "cohere_decoder_cache_external_v5_int8" : "cohere_decoder_cache_external_v5"
         return ["cohere_encoder_v3.mlmodelc/weights/weight.bin", "\(decoder).mlmodelc/weights/weight.bin",
                 "cohere_cross_kv.mlmodelc/weights/weight.bin", "vocab.json"].allSatisfy {
@@ -47,16 +57,25 @@ enum LocalModel: String, CaseIterable {
 /// Keeps one model in memory; switching models frees the other.
 actor LocalEngine {
     static let shared = LocalEngine()
-    private var loaded: (id: LocalModel, task: Task<CoherePipeline.LoadedModels, Error>)?
+    enum Loaded: @unchecked Sendable {  // only used from inside this actor
+        case cohere(CoherePipeline.LoadedModels)
+        case qwen(Qwen3ASRModel)
+    }
+    private var loaded: (id: LocalModel, task: Task<Loaded, Error>)?
     private let pipeline = CoherePipeline()
 
-    func models(_ m: LocalModel) async throws -> CoherePipeline.LoadedModels {
+    func models(_ m: LocalModel) async throws -> Loaded {
         if let loaded, loaded.id == m { return try await loaded.task.value }
         guard m.isInstalled else { throw KunyuError(message: "Local model files are missing in \(m.folder.path)") }
-        let task = Task {
-            try await CoherePipeline.loadModels(encoderDir: m.folder, decoderDir: m.folder, vocabDir: m.folder,
+        let task = Task { () async throws -> Loaded in
+            if m == .qwen {
+                Memory.cacheLimit = 256 << 20  // MLX otherwise keeps several GB of scratch buffers
+                return .qwen(try await Qwen3ASRModel.fromPretrained(
+                    modelId: "aufklarer/Qwen3-ASR-1.7B-MLX-8bit", cacheDir: m.folder, offlineMode: true))
+            }
+            return .cohere(try await CoherePipeline.loadModels(encoderDir: m.folder, decoderDir: m.folder, vocabDir: m.folder,
                                                 model: m == .nano ? .transcribe2Nano : .transcribe2,
-                                                wordTimestamps: false)
+                                                wordTimestamps: false))
         }
         loaded = (m, task)
         do { return try await task.value } catch {
@@ -68,8 +87,21 @@ actor LocalEngine {
     func unload() { loaded = nil }
 
     func transcribe(_ file: URL, _ m: LocalModel, language: String?) async throws -> Transcript {
-        let models = try await models(m)
+        let model = try await self.models(m)
         let samples = try AudioConverter().resampleAudioFile(file)
+        let seconds = Double(samples.count) / 16000
+        let models: CoherePipeline.LoadedModels
+        switch model {
+        case .cohere(let m): models = m
+        case .qwen(let q):
+            // The library blocks repeated 3-token phrases in audio over 15 s, which silently changes words
+            // when someone really repeats themselves ("Thursday afternoon" → "morning"). Keep that off.
+            let limit = Int(seconds * 20) + 64  // far above real speech; stops a runaway loop
+            let text = try q.transcribeThrowing(audio: samples, options: Qwen3DecodingOptions(
+                maxTokens: limit, language: language.flatMap { $0.isEmpty ? nil : $0 },
+                longInputThresholdSeconds: .infinity))
+            return Transcript(text: text.trimmingCharacters(in: .whitespacesAndNewlines), seconds: seconds, cost: nil)
+        }
         var lang: CohereAsrConfig.Language?
         if let language, !language.isEmpty {
             guard let l = CohereAsrConfig.Language(rawValue: language) else {
@@ -84,7 +116,7 @@ actor LocalEngine {
                                                   chunking: lang == nil ? .pauseAligned() : .automatic)
         return Transcript(warning: r.cappedWindows > 0 ? "Very dense speech: the end of a passage may be missing" : nil,
                           text: r.text.trimmingCharacters(in: .whitespacesAndNewlines),
-                          seconds: Double(samples.count) / 16000, cost: nil)
+                          seconds: seconds, cost: nil)
     }
 }
 #endif
