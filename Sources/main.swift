@@ -1,5 +1,5 @@
-// Kunyu (坤语): tap right Option to record, tap again to transcribe via OpenRouter,
-// then paste at the cursor (result also stays on the clipboard).
+// Kunyu (坤语): tap right Option to record, tap again to transcribe via OpenRouter or on this Mac,
+// then paste at the cursor (the earlier clipboard comes back afterwards).
 // Menu bar: history, usage/cost, last 3 recordings for retry, model and language.
 import AVFoundation
 import ApplicationServices
@@ -111,9 +111,20 @@ func checkKey(_ key: String) async -> String? {
 }
 
 /// Cloud or on-device, decided by the model id alone. A local model that can't run throws;
-/// it must never fall back to the cloud.
-func transcribe(_ file: URL, model: String) async throws -> Transcript {
-    if LocalModel.isLocal(model) { return try await transcribeLocally(file, model: model, language: language) }
+/// it must never fall back to the cloud. `hint`: vocabulary terms, for models that take a context hint.
+func transcribe(_ file: URL, model: String, hint: String? = nil) async throws -> Transcript {
+    if LocalModel.isLocal(model) {
+        return try await transcribeLocally(file, model: model, language: language, context: hint)
+    }
+    do {
+        return try await transcribeInCloud(file, model: model, prompt: hint)
+    } catch let e as KunyuError where hint != nil && e.message.hasPrefix("HTTP 400") {
+        // OpenRouter says providers ignore a prompt they can't use; if one refuses it anyway, go without.
+        return try await transcribeInCloud(file, model: model, prompt: nil)
+    }
+}
+
+func transcribeInCloud(_ file: URL, model: String, prompt: String?) async throws -> Transcript {
     let audio = try Data(contentsOf: file)
     let boundary = "Boundary-\(UUID().uuidString)"
     var body = Data()
@@ -122,6 +133,7 @@ func transcribe(_ file: URL, model: String) async throws -> Transcript {
     }
     field("model", model)
     if let language, !language.isEmpty { field("language", language) }
+    if let prompt { field("prompt", prompt) }  // "context to guide transcription, such as domain vocabulary"
     body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.m4a\"\r\nContent-Type: audio/mp4\r\n\r\n".data(using: .utf8)!)
     body.append(audio)
     body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
@@ -206,7 +218,8 @@ func cleanupDeadline(_ raw: String) -> TimeInterval { 10 + Double(raw.count) / 3
 func effectiveCleanupModel(for model: String) -> String { LocalModel.isLocal(model) ? "" : cleanupModel }
 
 /// Tidies a transcript with a small chat model. Throws on any problem, so the caller can fall back to the raw text.
-func cleanUp(_ raw: String, model: String, clipboard: Bool = false) async throws -> Cleaned {
+func cleanUp(_ raw: String, model: String, clipboard: Bool = false,
+             vocabulary: Vocabulary = Vocabulary(terms: [])) async throws -> Cleaned {
     // timeoutIntervalForResource caps total time (URLRequest's timeout only caps idle time).
     let config = URLSessionConfiguration.ephemeral
     config.timeoutIntervalForResource = cleanupDeadline(raw)
@@ -219,7 +232,8 @@ func cleanUp(_ raw: String, model: String, clipboard: Bool = false) async throws
     req.setValue(appName, forHTTPHeaderField: "X-Title")
     let body: [String: Any] = [
         "model": model,
-        "messages": [["role": "system", "content": cleanupPrompt + (clipboard ? clipboardPrompt : "")],
+        "messages": [["role": "system", "content": cleanupPrompt + vocabulary.cleanupPrompt
+                                                  + (clipboard ? clipboardPrompt : "")],
                      ["role": "user", "content": "<transcript>\n\(raw)\n</transcript>"]],
         "temperature": 0,
         "max_tokens": max(256, raw.utf8.count * 2),  // generous for Latin text and CJK alike
@@ -253,6 +267,40 @@ func cleanUp(_ raw: String, model: String, clipboard: Bool = false) async throws
     }
     let cost = ((json?["usage"] as? [String: Any])?["cost"] as? NSNumber)?.doubleValue
     return Cleaned(text: text, cost: cost)
+}
+
+// MARK: - From recording to text
+
+/// On by default. `defaults write me.diskun.kunyu tidyWithoutModel -bool false` keeps fillers and stutters
+/// when no Clean Up model ran (local models, Clean Up off, or Clean Up failed).
+var tidyWithoutModel: Bool { UserDefaults.standard.object(forKey: "tidyWithoutModel") as? Bool ?? true }
+
+struct Dictation {
+    let transcript: Transcript  // the model's text, minus invented credits and echoed vocabulary
+    let text: String            // after Clean Up and the fixed rules, before the clipboard is expanded
+    let cleaned: Cleaned?
+    let cleanupError: String?
+    let tidied: Bool            // fillers and stutters removed by rules, not by a model
+}
+
+/// Transcribe, scrub, clean up (if a cleanup model is set), then the fixed rules.
+func dictate(_ file: URL, model: String, cleaner: String, clipboard: Bool,
+             phase: @escaping (String) async -> Void = { _ in }) async throws -> Dictation {
+    let vocabulary = Vocabulary.load()
+    let t0 = try await transcribe(file, model: model, hint: vocabulary.hint)
+    let t = Transcript(warning: t0.warning, text: scrub(t0.text, terms: vocabulary.hintTerms),
+                       seconds: t0.seconds, cost: t0.cost)
+    var cleaned: Cleaned?
+    var cleanupError: String?
+    if !cleaner.isEmpty, !t.text.isEmpty {
+        await phase("Cleaning up…")
+        do { cleaned = try await cleanUp(t.text, model: cleaner, clipboard: clipboard, vocabulary: vocabulary) }
+        catch { cleanupError = error.localizedDescription }  // the raw text goes through the rules instead
+    }
+    let tidy = cleaned == nil && tidyWithoutModel
+    let text = t.text.isEmpty ? "" : polish(cleaned?.text ?? t.text, vocabulary: vocabulary, tidy: tidy,
+                                            language: language)
+    return Dictation(transcript: t, text: text, cleaned: cleaned, cleanupError: cleanupError, tidied: tidy)
 }
 
 // MARK: - Clipboard as context
@@ -545,9 +593,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let usage = Usage(seedFrom: History().entries)
     let recordings = Recordings()
     var recorder: AVAudioRecorder?
-    var state = State.idle { didSet { phase = nil; updateIcon() } }
+    var state = State.idle { didSet { phase = nil; escArmedAt = nil; notice = nil; updateIcon() } }
     var phase: String?  // finer status while transcribing, e.g. "Cleaning up…"
     var lastError: String?
+    var notice: String?  // short text beside the menu bar icon
+    // Keep recording this long after the stop tap: the last syllable often ends just as the key goes down.
+    static let tail = 0.2
+    var stopWork: DispatchWorkItem?  // the pending stop during the tail
+    // Esc on a recording this long asks first: a second Esc within the window discards it.
+    static let longRecording = 5.0
+    static let confirmWindow = 3.0
+    var escArmedAt: Date?
     // The user's own clipboard text. Kunyu pastes via the clipboard, so after a dictation the clipboard
     // holds the transcript; while it still does (same changeCount), the earlier copy is what the user means.
     var userClip: (text: String?, at: Date)?
@@ -585,10 +641,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ note: Notification) {
         MediaPause.resume(wait: true)  // quit while recording: don't leave the music paused
+        Paste.flush()  // quit right after a paste: put the earlier clipboard back first
     }
 
     @objc func toggleClipboardContext() {
         UserDefaults.standard.set(!clipboardContextEnabled, forKey: "clipboardContext")
+    }
+
+    @objc func toggleKeepOnClipboard() {
+        UserDefaults.standard.set(!keepOnClipboard, forKey: "keepOnClipboard")
+    }
+
+    @objc func toggleTidy() {
+        UserDefaults.standard.set(!tidyWithoutModel, forKey: "tidyWithoutModel")
+    }
+
+    @objc func editVocabulary() {
+        Vocabulary.ensureFile()
+        NSWorkspace.shared.open(Vocabulary.file)
     }
 
     @objc func togglePauseMedia() {
@@ -713,7 +783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func handle(_ e: NSEvent) {
         if e.type == .keyDown {
             if rightOptionDownAt != nil { tapSpoiled = true }
-            if e.keyCode == 53, state == .recording { cancelRecording() }  // Esc
+            if e.keyCode == 53, state == .recording { escape() }
             return
         }
         guard e.keyCode == Self.rightOptionKeyCode else {
@@ -736,6 +806,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .idle: startRecording()
         case .recording: stopAndTranscribe()
         case .transcribing: NSSound.beep()
+        }
+    }
+
+    /// Esc cancels at once, except a recording of 5 s or more: then the first Esc asks and a second one
+    /// within 3 s discards it, so a stray Esc can't throw away a long dictation.
+    func escape() {
+        let now = Date()
+        let armed = escArmedAt.map { now.timeIntervalSince($0) <= Self.confirmWindow } ?? false
+        guard !armed, stopWork == nil, (recorder?.currentTime ?? 0) >= Self.longRecording else {
+            cancelRecording()
+            return
+        }
+        escArmedAt = now
+        notice = "Esc again to discard"
+        updateIcon()
+        NSSound(named: "Bottle")?.play()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.confirmWindow) { [weak self] in
+            guard let self, self.escArmedAt == now else { return }  // not pressed again, or a newer press
+            self.escArmedAt = nil
+            self.notice = nil
+            self.updateIcon()
         }
     }
 
@@ -768,6 +859,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func cancelRecording() {
         guard let r = recorder else { return }
+        stopWork?.cancel()
+        stopWork = nil
         r.stop()
         MediaPause.resume()
         try? FileManager.default.removeItem(at: r.url)
@@ -777,27 +870,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func stopAndTranscribe() {
+        guard let r = recorder, stopWork == nil else { return }
+        escArmedAt = nil
+        notice = nil
+        if r.currentTime < 0.4 {  // stray double-tap: not worth an API call
+            r.stop()
+            MediaPause.resume()
+            recorder = nil
+            try? FileManager.default.removeItem(at: r.url)
+            state = .idle
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in self?.finishRecording() }
+        stopWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.tail, execute: work)
+    }
+
+    /// The end of the tail: stop, then transcribe.
+    func finishRecording() {
+        stopWork = nil
         guard let r = recorder else { return }
         let duration = r.currentTime
         r.stop()
         MediaPause.resume()
         recorder = nil
-        if duration < 0.4 {  // stray double-tap: not worth an API call
-            try? FileManager.default.removeItem(at: r.url)
-            state = .idle
-            return
-        }
-        NSSound(named: "Pop")?.play()
+        NSSound(named: "Pop")?.play()  // after the stop, so the sound isn't recorded
         let rec = Recording(file: r.url.lastPathComponent, date: Date(), duration: duration)
         recordings.add(rec)
         // A copy older than 10 minutes is probably not what "the clipboard" means any more.
         let clip = clipboardContextEnabled && Date().timeIntervalSince(userClip?.at ?? .distantPast) < 600
             ? userClip?.text : nil
-        run(rec, clipboard: clip)
+        run(rec, clipboard: clip, checkSilence: true)
     }
 
     /// `clip`: clipboard snapshot from when this recording started (nil for retries).
-    func run(_ rec: Recording, clipboard clip: String? = nil) {
+    /// `checkSilence`: skip recordings without speech (not for retries: a retry is a deliberate choice).
+    func run(_ rec: Recording, clipboard clip: String? = nil, checkSilence: Bool = false) {
         state = .transcribing
         let audio = recordings.url(rec)
         // Read the settings once: changing the menu mid-run must not send this recording elsewhere.
@@ -805,19 +913,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let cleaner = effectiveCleanupModel(for: model)
         if LocalModel.isLocal(model) { phase = "Transcribing on this Mac…" }
         Task.detached {
-            do {
-                let t = try await transcribe(audio, model: model)
-                var cleaned: Cleaned?
-                var cleanupError: String?
-                if !cleaner.isEmpty, !t.text.isEmpty {
-                    await MainActor.run { self.phase = "Cleaning up…" }
-                    do { cleaned = try await cleanUp(t.text, model: cleaner, clipboard: clip != nil) }
-                    catch { cleanupError = error.localizedDescription }  // paste the raw text instead
-                }
-                let (c, e) = (cleaned, cleanupError)
+            // Models invent text for silence ("Thank you."), so a silent recording is never sent.
+            if checkSilence, let levels = measureLevels(audio), !levels.hasSpeech {
                 await MainActor.run {
-                    self.finish(t, model: model, cleaned: c, cleaner: cleaner, rec: rec, clipboard: clip)
-                    if let e { self.lastError = e; NSLog("Kunyu cleanup: %@", e) }
+                    let message = "No speech heard, so nothing was transcribed. Retry it if that's wrong."
+                    self.recordings.setError(rec.file, message)
+                    self.fail(message)
+                }
+                return
+            }
+            do {
+                let d = try await dictate(audio, model: model, cleaner: cleaner, clipboard: clip != nil) { p in
+                    await MainActor.run { self.phase = p }
+                }
+                await MainActor.run {
+                    self.finish(d, model: model, cleaner: cleaner, rec: rec, clipboard: clip)
+                    if let e = d.cleanupError { self.lastError = e; NSLog("Kunyu cleanup: %@", e) }
                 }
             } catch {
                 await MainActor.run {
@@ -828,20 +939,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func finish(_ t: Transcript, model: String, cleaned: Cleaned?, cleaner: String, rec: Recording, clipboard clip: String?) {
+    func finish(_ d: Dictation, model: String, cleaner: String, rec: Recording, clipboard clip: String?) {
         state = .idle
+        let t = d.transcript
         lastError = t.warning
         recordings.setError(rec.file, nil)
-        guard !t.text.isEmpty else { NSSound.beep(); return }
-        let text = expandClipboard(cleaned?.text ?? t.text, with: clip)
-        let cost: Double? = t.cost == nil && cleaned?.cost == nil ? nil : (t.cost ?? 0) + (cleaned?.cost ?? 0)
+        guard !d.text.isEmpty else { lastError = t.warning ?? "No words recognized"; NSSound.beep(); return }
+        let text = expandClipboard(d.text, with: clip)
+        let cost: Double? = t.cost == nil && d.cleaned?.cost == nil ? nil : (t.cost ?? 0) + (d.cleaned?.cost ?? 0)
+        let changed = d.text != t.text
         history.add(Entry(date: Date(), text: text, model: model, seconds: t.seconds ?? rec.duration, cost: cost,
-                          raw: cleaned == nil ? nil : t.text, cleanupModel: cleaned == nil ? nil : cleaner))
+                          raw: changed ? t.text : nil,
+                          cleanupModel: d.cleaned != nil ? cleaner : changed ? "rules" : nil))
         usage.record(cost: cost, seconds: t.seconds ?? rec.duration)
-        copy(text)
-        ownPasteCount = NSPasteboard.general.changeCount
-        // Small delay so the just-released Option key can't leak into the paste.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.pasteIntoFrontApp() }
+        Paste.paste(text) { self.ownPasteCount = $0 }
     }
 
     func fail(_ message: String) {
@@ -856,15 +967,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSPasteboard.general.setString(text, forType: .string)
     }
 
-    func pasteIntoFrontApp() {
-        let src = CGEventSource(stateID: .combinedSessionState)
-        for down in [true, false] {
-            let e = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: down)  // 'V'
-            e?.flags = .maskCommand
-            e?.post(tap: .cghidEventTap)
-        }
-    }
-
     // MARK: Menu bar
 
     func updateIcon() {
@@ -874,7 +976,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         button.image?.accessibilityDescription = appName
         let missing = permissionsMissing
         button.alphaValue = missing ? 0.5 : 1
-        button.title = missing ? "!" : ""
+        button.title = missing ? "!" : notice.map { " \($0)" } ?? ""
         button.imagePosition = .imageLeading
         button.toolTip = missing ? "\(appName) needs setup: click to finish" : appName
     }
@@ -887,7 +989,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             switch state {
             case .idle: status = "Tap right ⌥ to dictate"
-            case .recording: status = "Recording… tap right ⌥ to finish, Esc to cancel"
+            case .recording: status = escArmedAt != nil ? "Press Esc again to discard this recording"
+                : "Recording… tap right ⌥ to finish, Esc to cancel"
             case .transcribing: status = phase ?? "Transcribing…"
             }
         }
@@ -976,6 +1079,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clipItem.toolTip = "Say “…from the clipboard” or “what I copied” and the copied text is pasted there. "
             + "Needs Clean Up. Never sends passwords; the copied text itself is not sent to any model."
         menu.addItem(clipItem)
+        let keepItem = item("Keep Dictation on Clipboard", #selector(toggleKeepOnClipboard))
+        keepItem.state = keepOnClipboard ? .on : .off
+        keepItem.toolTip = "Off: after pasting, Kunyu puts back what you had copied before. "
+            + "Every dictation is in History either way."
+        menu.addItem(keepItem)
+        let tidyItem = item("Remove Fillers Without Clean Up", #selector(toggleTidy))
+        tidyItem.state = tidyWithoutModel ? .on : .off
+        tidyItem.toolTip = "When no Clean Up model runs (local models, Clean Up off or failed), fixed rules remove "
+            + "um, uh, äh, a lone 嗯 or 呃, and stutters like “the the”. Nothing leaves this Mac."
+        menu.addItem(tidyItem)
+        let count = Vocabulary.load().terms.count
+        let vocabItem = item("Vocabulary…" + (count > 0 ? "  (\(count) terms)" : ""), #selector(editVocabulary))
+        vocabItem.toolTip = "Names and terms to spell your way, and spellings to fix. Opens a text file: "
+            + "one term per line, misheard spellings after “<-”."
+        menu.addItem(vocabItem)
         let login = item("Launch at Login", #selector(toggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
@@ -1164,6 +1282,21 @@ if args.count == 2, args[1] == "--now-playing" {
     print(MediaPause.nowPlaying().map { "\($0.playing ? "playing" : "paused")|\($0.app)" } ?? "unknown")
     exit(0)
 }
+if args.count == 2, args[1] == "--polish" {
+    // The fixed rules alone, no model: echo "um, the the github" | Kunyu --polish
+    let raw = String(data: FileHandle.standardInput.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    let v = Vocabulary.load()
+    print(polish(scrub(raw.trimmingCharacters(in: .whitespacesAndNewlines), terms: v.hintTerms),
+                 vocabulary: v, tidy: true, language: language))
+    exit(0)
+}
+if args.count == 3, args[1] == "--levels" {
+    // What the silence check sees: Kunyu --levels file.m4a
+    guard let l = measureLevels(URL(fileURLWithPath: args[2])) else { stderr("error: can't read the file"); exit(1) }
+    print(String(format: "loudest %.1f dBFS · loud %d ms · sustained %d ms · %@", l.loudest, l.loudMs, l.sustainedMs,
+                 l.hasSpeech ? "speech" : "silent (would be skipped)"))
+    exit(0)
+}
 if args.count >= 2, args[1] == "--cleanup" {
     // CLI test path: echo "um, text" | Kunyu --cleanup [model]   (prints cleaned text; model, time, cost on stderr)
     let m = args.count >= 3 ? args[2] : (cleanupModel.isEmpty ? defaultCleanupModel : cleanupModel)
@@ -1172,7 +1305,7 @@ if args.count >= 2, args[1] == "--cleanup" {
     Task.detached {
         let start = Date()
         do {
-            let c = try await cleanUp(raw, model: m)
+            let c = try await cleanUp(raw, model: m, vocabulary: Vocabulary.load())
             print(c.text)
             stderr(String(format: "[%@] %.2f s · %@", m, Date().timeIntervalSince(start), c.cost.map { money($0) } ?? "?"))
             exit(0)
@@ -1190,20 +1323,20 @@ if args.count == 3 || args.count == 4, args[1] == "--transcribe" {
     Task.detached {
         do {
             let start = Date()
-            let t = try await transcribe(URL(fileURLWithPath: args[2]), model: m)
+            let file = URL(fileURLWithPath: args[2])
+            if let l = measureLevels(file), !l.hasSpeech {
+                stderr(String(format: "note: the app would skip this as silent (loudest %.0f dBFS)", l.loudest))
+            }
+            let d = try await dictate(file, model: m, cleaner: cleaner, clipboard: false)
+            let t = d.transcript
             if LocalModel.isLocal(m) { stderr(String(format: "on this Mac: %.2f s", Date().timeIntervalSince(start))) }
             if let w = t.warning { stderr("warning: \(w)") }
-            var text = t.text, cost = t.cost
-            if !cleaner.isEmpty, !text.isEmpty {
-                do {
-                    let c = try await cleanUp(text, model: cleaner)
-                    stderr("raw: \(text)")
-                    text = c.text
-                    cost = (cost ?? 0) + (c.cost ?? 0)
-                } catch { stderr("cleanup skipped: \(error.localizedDescription)") }
-            }
-            print(text)
-            stderr("[\(m) + \(cleaner.isEmpty ? "no cleanup" : cleaner)] \(t.seconds.map { minutes($0) } ?? "?") · \(cost.map { money($0) } ?? "?")")
+            if let e = d.cleanupError { stderr("cleanup skipped: \(e)") }
+            if d.text != t.text { stderr("raw: \(t.text)") }
+            print(d.text)
+            let cost: Double? = t.cost == nil && d.cleaned?.cost == nil ? nil : (t.cost ?? 0) + (d.cleaned?.cost ?? 0)
+            let how = d.cleaned != nil ? cleaner : d.tidied ? "rules" : "no cleanup"
+            stderr("[\(m) + \(how)] \(t.seconds.map { minutes($0) } ?? "?") · \(cost.map { money($0) } ?? "?")")
             exit(0)
         } catch {
             FileHandle.standardError.write("error: \(error.localizedDescription)\n".data(using: .utf8)!)
