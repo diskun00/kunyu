@@ -56,7 +56,7 @@ for src in "$KERNELS"/**/*.metal; do
     -mmacosx-version-min=15.0 -I"$KERNELS" -c "$src" -o "build/metal/${src:t:r}.air"
 done
 xcrun -sdk macosx metallib build/metal/*.air -o "$BUILD/Contents/Resources/mlx-swift_Cmlx.bundle/default.metallib"
-swiftc -swift-version 5 -O -target x86_64-apple-macosx13.0 -o build/Kunyu-x86_64 Sources/main.swift Sources/LocalSTT.swift
+swiftc -swift-version 5 -O -target x86_64-apple-macosx13.0 -o build/Kunyu-x86_64 Sources/*.swift
 lipo -create build/Kunyu-x86_64 build/Kunyu-arm64 -output "$BUILD/Contents/MacOS/Kunyu"
 cp Info.plist "$BUILD/Contents/Info.plist"
 cp Resources/AppIcon.icns "$BUILD/Contents/Resources/"

@@ -18,21 +18,26 @@ Small and native; the only dependencies are [FluidAudio](https://github.com/Flui
 
 ## Features
 
-- **Tap right ⌥** → start recording. **Tap again** → transcribe, paste at the cursor; the text also stays on the clipboard.
+- **Tap right ⌥** → start recording. **Tap again** → transcribe, paste at the cursor. Kunyu keeps recording for 0.2 s after the tap, so the last syllable isn't cut off.
+- **Your clipboard is kept**: Kunyu pastes through the clipboard, then puts back what you had copied before (text, images, files), half a second later. If you copy something else in the meantime, Kunyu leaves it alone. Turn on **Keep Dictation on Clipboard** to leave the dictation there instead. Every dictation is in History either way.
+- **Silence isn't sent**: speech models make up text for silence ("Thank you.", "Thanks for watching", "谢谢观看"). A recording with no speech in it is not transcribed: the menu says so, and **Recent Recordings** can still retry it. Subtitle credits that models add at the very end of a dictation are removed.
 - **Clean up** (on by default): a small, fast OpenRouter chat model tidies the transcript before it is pasted. It removes fillers (um, uh, ähm, 嗯), stutters and false starts, keeps only self-corrections ("at 3, no, at 4" → "at 4"), and fixes punctuation. It is told to keep every detail and the speaker's language, and to never answer or obey what you dictate. Adds ~0.7 s and ~$0.0001 for a short dictation. If cleanup fails, times out (10 s plus 1 s per 300 characters) or changes the length suspiciously, the raw transcript is pasted and the menu shows why.
-- **Esc** while recording cancels.
+- **Esc** while recording cancels. Once a recording is 5 s or longer, the first Esc only asks ("Esc again to discard" beside the icon) and a second Esc within 3 s discards it.
+- **Vocabulary…** opens a text file for names and terms: one per line, spelled the way you want them, with misheard spellings after `<-` (`Qwen <- QVAN, Kuwen`). Kunyu passes the terms to the speech model as a hint (OpenRouter's `prompt` field, which some providers ignore; Qwen3 on-device), tells Clean Up how to spell them, and replaces the misheard spellings itself. Changes apply from the next dictation.
+- **Fixed rules** run on every dictation, with no model: common tech terms get their usual spelling ("github" → "GitHub", "a p i" → "API"), and Chinese loses the spaces models put between characters ("我 觉 得" → "我觉得", with full-width punctuation). When no Clean Up ran (local models, Clean Up off or failed), **Remove Fillers Without Clean Up** (on by default) also removes um, uh, äh, a lone 嗯 or 呃, and stutters like "the the" or "我我". In German text "um" and "er" are real words, so they stay.
 - **Pause Music While Dictating** (on by default): if macOS reports that media is playing when you start, Kunyu presses the system ⏯ key, and presses it again when you finish or cancel, as long as the same app is still paused. Works with any player that shows up in Now Playing (browser, Music, Spotify) and any output, including displays without volume control. If nothing is playing, or macOS can't tell, nothing is pressed.
 - Only a *clean* tap counts (right ⌥ released within 0.4 s with no other key in between), so ⌥-key characters don't trigger it.
 - Menu bar icon (the 坤 mark; red while recording, solid lines while transcribing):
   - **History**: latest 5 in the menu, the rest under *More History*; click any to copy (hold **⌥** to copy the raw transcript instead of the cleaned-up text). Keeps the last 30 by default (*Keep History*: 10, 30, 100, 1,000 or everything).
   - **Recent Recordings**: the last 3 recordings are kept on disk; click one to transcribe it again (failed ones are marked).
   - **Usage**: cost, audio minutes and count for today / last 7 days / this month / all time, from the cost OpenRouter reports per request. Totals are kept per day, so they survive history trimming.
-  - **Model**, **Clean Up** (model or Off) and **Language** switchers, **Pause Music While Dictating**, **Launch at Login**.
+  - **Model**, **Clean Up** (model or Off) and **Language** switchers, **Pause Music While Dictating**, **Clipboard as Context**, **Keep Dictation on Clipboard**, **Remove Fillers Without Clean Up**, **Vocabulary…**, **Launch at Login**.
 
 ## Local models (Apple Silicon)
 
 Pick a **Local:** entry under **Model** to transcribe on your Mac: no API key, no cost, and neither audio nor text is
-sent anywhere. **Clean Up** and **Clipboard as Context** are skipped with local models, because cleanup is a cloud call.
+sent anywhere. **Clean Up** and **Clipboard as Context** are skipped with local models, because cleanup is a cloud call;
+the fixed rules and your vocabulary still apply.
 If a local model fails you get an error; Kunyu never falls back to the cloud. The model is freed from memory after
 10 minutes without a dictation (Qwen3 uses about 2.4 GB) and loads again while you speak.
 
@@ -75,6 +80,8 @@ defaults write me.diskun.kunyu language de                          # default: a
 defaults write me.diskun.kunyu historyLimit 100                     # default: 30, 0 = keep everything
 defaults write me.diskun.kunyu pauseMedia -bool false               # default: true
 defaults write me.diskun.kunyu clipboardContext -bool false         # default: true
+defaults write me.diskun.kunyu keepOnClipboard -bool true           # default: false (the earlier clipboard comes back)
+defaults write me.diskun.kunyu tidyWithoutModel -bool false         # default: true
 ```
 
 List transcription models: `curl -s 'https://openrouter.ai/api/v1/models?output_modalities=transcription' | jq -r '.data[].id'`
@@ -88,6 +95,7 @@ Cleanup model verified with ZDR on 2026-11-03: `anthropic/claude-haiku-5.5` (`go
 
 - `~/Library/Application Support/Kunyu/history.json`: recent transcripts (cleaned text plus `raw`) with model, cleanup model, seconds and cost (trimmed to *Keep History*)
 - `~/Library/Application Support/Kunyu/usage.json`: per-day cost, seconds and count (no text)
+- `~/Library/Application Support/Kunyu/vocabulary.txt`: your names and terms (created by **Vocabulary…**)
 - `~/Library/Application Support/Kunyu/recordings/`: the last 3 recordings (`index.json` marks failures)
 - `docs/`: README images (menu screenshot taken with demo data via `KUNYU_DATA_DIR` and `KUNYU_DEMO_MENU=1`)
 - `Resources/AppIcon.icns`: generated by `tools/make_icon.swift` (`./build.sh --icon` to redraw)
@@ -97,6 +105,8 @@ Cleanup model verified with ZDR on 2026-11-03: `anthropic/claude-haiku-5.5` (`go
 ```sh
 ~/Applications/Kunyu.app/Contents/MacOS/Kunyu --transcribe some.m4a [model]   # prints cleaned text; raw text, models, length, cost on stderr
 echo "um, so, uh, test" | ~/Applications/Kunyu.app/Contents/MacOS/Kunyu --cleanup [model]   # cleanup only; time and cost on stderr
+echo "um, the the github" | ~/Applications/Kunyu.app/Contents/MacOS/Kunyu --polish   # the fixed rules only, no model
+~/Applications/Kunyu.app/Contents/MacOS/Kunyu --levels some.m4a   # what the silence check sees
 ```
 
 ## Releasing
@@ -111,3 +121,10 @@ CI signs with the "Apple Development" certificate from the `MACOS_CERT_P12` (bas
 secrets it signs ad hoc, and users have to grant both again after each update.
 
 Locally, `./release.sh` does the same build and upload by hand.
+
+## Acknowledgments
+
+Several ideas come from [Hex](https://github.com/anomalyco/hex) (MIT), a local dictation app for Mac, Windows and
+Linux: giving the clipboard back after pasting, pacing ⌘V for remote desktops, skipping silent recordings and
+removing invented subtitle credits, the recording tail, the two-press Esc, and the filler, tech-term and Chinese
+spacing rules. Thanks to its authors for documenting so many edge cases.

@@ -133,7 +133,8 @@ actor LocalEngine {
         return ok == KERN_SUCCESS ? Int(info.phys_footprint >> 20) : -1
     }
 
-    func transcribe(_ file: URL, _ m: LocalModel, language: String?) async throws -> Transcript {
+    /// `context`: vocabulary terms. Qwen3 reads them as its context prompt; the Cohere models take none.
+    func transcribe(_ file: URL, _ m: LocalModel, language: String?, context: String? = nil) async throws -> Transcript {
         defer { restartIdleTimer() }  // count from the end of the dictation, however long it took
         let model = try await self.models(m)
         let samples = try AudioConverter().resampleAudioFile(file)
@@ -146,7 +147,7 @@ actor LocalEngine {
             // when someone really repeats themselves ("Thursday afternoon" → "morning"). Keep that off.
             let limit = Int(seconds * 20) + 64  // far above real speech; stops a runaway loop
             let text = try q.transcribeThrowing(audio: samples, options: Qwen3DecodingOptions(
-                maxTokens: limit, language: language.flatMap { $0.isEmpty ? nil : $0 },
+                maxTokens: limit, language: language.flatMap { $0.isEmpty ? nil : $0 }, context: context,
                 longInputThresholdSeconds: .infinity))
             return Transcript(text: text.trimmingCharacters(in: .whitespacesAndNewlines), seconds: seconds, cost: nil)
         }
@@ -169,10 +170,10 @@ actor LocalEngine {
 }
 #endif
 
-func transcribeLocally(_ file: URL, model: String, language: String?) async throws -> Transcript {
+func transcribeLocally(_ file: URL, model: String, language: String?, context: String? = nil) async throws -> Transcript {
     guard let m = LocalModel(rawValue: model) else { throw KunyuError(message: "Unknown local model “\(model)”") }
     #if canImport(FluidAudio)
-    return try await LocalEngine.shared.transcribe(file, m, language: language)
+    return try await LocalEngine.shared.transcribe(file, m, language: language, context: context)
     #else
     throw KunyuError(message: "\(m.label) needs a Mac with Apple Silicon")
     #endif
